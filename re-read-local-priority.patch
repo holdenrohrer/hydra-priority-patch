@@ -1,0 +1,130 @@
+diff --git a/subprojects/crates/db/src/connection.rs b/subprojects/crates/db/src/connection.rs
+index 77f48e8..60ebdc4 100644
+--- a/subprojects/crates/db/src/connection.rs
++++ b/subprojects/crates/db/src/connection.rs
+@@ -41,7 +41,8 @@ impl Connection {
+             r#"
+             SELECT
+               id,
+-              globalPriority
++              globalPriority,
++              priority
+             FROM builds
+             WHERE finished = 0;"#
+         )
+diff --git a/subprojects/crates/db/src/models.rs b/subprojects/crates/db/src/models.rs
+index 2d68382..a9c8f78 100644
+--- a/subprojects/crates/db/src/models.rs
++++ b/subprojects/crates/db/src/models.rs
+@@ -71,6 +71,7 @@ pub struct Jobset {
+ pub struct BuildSmall {
+     pub id: BuildID,
+     pub globalpriority: i32,
++    pub priority: i32,
+ }
+ 
+ #[derive(Debug)]
+diff --git a/subprojects/hydra-queue-runner/src/io/build.rs b/subprojects/hydra-queue-runner/src/io/build.rs
+index d5d3534..c491878 100644
+--- a/subprojects/hydra-queue-runner/src/io/build.rs
++++ b/subprojects/hydra-queue-runner/src/io/build.rs
+@@ -25,7 +25,7 @@ impl From<std::sync::Arc<crate::state::Build>> for Build {
+             timestamp: item.timestamp,
+             max_silent_time: item.max_silent_time,
+             timeout: item.timeout,
+-            local_priority: item.local_priority,
++            local_priority: item.local_priority.load(Ordering::Relaxed),
+             global_priority: item.global_priority.load(Ordering::Relaxed),
+             finished_in_db: item.get_finished_in_db(),
+         }
+diff --git a/subprojects/hydra-queue-runner/src/state/build.rs b/subprojects/hydra-queue-runner/src/state/build.rs
+index 65f5639..6abaa87 100644
+--- a/subprojects/hydra-queue-runner/src/state/build.rs
++++ b/subprojects/hydra-queue-runner/src/state/build.rs
+@@ -22,7 +22,7 @@ pub struct Build {
+     pub timestamp: jiff::Timestamp,
+     pub max_silent_time: i32,
+     pub timeout: i32,
+-    pub local_priority: i32,
++    pub local_priority: AtomicI32,
+     pub global_priority: AtomicI32,
+ 
+     toplevel: arc_swap::ArcSwapOption<Step>,
+@@ -59,7 +59,7 @@ impl Build {
+             timestamp: jiff::Timestamp::now(),
+             max_silent_time: i32::MAX,
+             timeout: i32::MAX,
+-            local_priority: 1000,
++            local_priority: AtomicI32::new(1000),
+             global_priority: 1000.into(),
+             toplevel: arc_swap::ArcSwapOption::from(None),
+             jobset: Arc::new(Jobset::new(JobsetID::MAX, "debug", "debug")),
+@@ -78,7 +78,7 @@ impl Build {
+             timestamp: jiff::Timestamp::from_second(v.timestamp)?,
+             max_silent_time: v.maxsilent.unwrap_or(3600),
+             timeout: v.timeout.unwrap_or(36000),
+-            local_priority: v.priority,
++            local_priority: AtomicI32::new(v.priority),
+             global_priority: v.globalpriority.into(),
+             toplevel: arc_swap::ArcSwapOption::from(None),
+             jobset,
+@@ -134,7 +134,7 @@ impl Build {
+                     step.atomic_state
+                         .highest_local_priority
+                         .load(Ordering::Relaxed),
+-                    self.local_priority,
++                    self.local_priority.load(Ordering::Relaxed),
+                 ),
+                 Ordering::Relaxed,
+             );
+@@ -714,20 +714,31 @@ impl Builds {
+         builds.values().map(|v| v.clone().into()).collect()
+     }
+ 
+-    pub fn update_priorities(&self, curr_ids: &HashMap<BuildID, i32>) {
++    pub fn update_priorities(&self, curr_ids: &HashMap<BuildID, (i32, i32)>) {
+         let mut builds = self.inner.write();
+         builds.retain(|k, _| curr_ids.contains_key(k));
+         for (id, build) in builds.iter() {
+-            let Some(new_priority) = curr_ids.get(id) else {
+-                // we should never get into this case because of the retain above
++            let Some((new_global, new_local)) = curr_ids.get(id) else {
+                 continue;
+             };
+ 
+-            if build.global_priority.load(Ordering::Relaxed) < *new_priority {
+-                tracing::info!("priority of build {id} increased");
++            let global_bumped =
++                build.global_priority.load(Ordering::Relaxed) < *new_global;
++            let local_bumped =
++                build.local_priority.load(Ordering::Relaxed) < *new_local;
++
++            if global_bumped {
+                 build
+                     .global_priority
+-                    .store(*new_priority, Ordering::Relaxed);
++                    .store(*new_global, Ordering::Relaxed);
++            }
++            if local_bumped {
++                build
++                    .local_priority
++                    .store(*new_local, Ordering::Relaxed);
++            }
++            if global_bumped || local_bumped {
++                tracing::info!("priority of build {id} bumped");
+                 build.propagate_priorities();
+             }
+         }
+diff --git a/subprojects/hydra-queue-runner/src/state/mod.rs b/subprojects/hydra-queue-runner/src/state/mod.rs
+index c62128f..c28eaad 100644
+--- a/subprojects/hydra-queue-runner/src/state/mod.rs
++++ b/subprojects/hydra-queue-runner/src/state/mod.rs
+@@ -512,7 +512,7 @@ impl State {
+             .get_not_finished_builds_fast()
+             .await?
+             .into_iter()
+-            .map(|b| (b.id, b.globalpriority))
++            .map(|b| (b.id, (b.globalpriority, b.priority)))
+             .collect();
+         self.builds.update_priorities(&curr_ids);
+ 
